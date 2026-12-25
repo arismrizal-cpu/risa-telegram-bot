@@ -1,18 +1,19 @@
 """
-@RisaGeminiBot — Versi Vercel Serverless (Webhook 24/7, Gratis Tanpa Kartu Kredit)
-Arsitektur: Telegram Webhook -> FastAPI (Vercel) -> Whitelist -> Gemini API -> Guardrail -> Google Sheets
+@RisaGeminiBot — Versi 3 (Vercel Serverless + Smart Intent Router + Voice Note + /undo + /reimburse + Daily Cron 21.00 WIB)
+Arsitektur: Telegram Webhook -> FastAPI (Vercel) -> Whitelist -> Gemini Multimodal -> Guardrail -> Google Sheets
 """
 
 import io
 import json
 import logging
 import os
+from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from typing import Literal, Optional
 
 import gspread
 from dotenv import load_dotenv
-from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi import FastAPI, Header, HTTPException, Query, Request
 from google import genai
 from google.genai import types
 from google.oauth2.service_account import Credentials
@@ -36,6 +37,7 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 ALLOWED_USER_ID = int(os.getenv("ALLOWED_USER_ID", "0"))
 SPREADSHEET_ID = os.getenv("SPREADSHEET_ID", "")
 WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "")
+CRON_SECRET = os.getenv("CRON_SECRET", "")
 GOOGLE_CREDENTIALS_FILE = os.getenv("GOOGLE_CREDENTIALS_FILE", "credentials.json")
 GOOGLE_CREDENTIALS_JSON = os.getenv("GOOGLE_CREDENTIALS_JSON", "")
 SHEET_TAB_NAME = "Log Pengeluaran"
@@ -47,11 +49,15 @@ logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     level=logging.INFO,
 )
-logger = logging.getLogger("RisaVercel")
+logger = logging.getLogger("RisaVercelV3")
 
 
 def today_wib_iso() -> str:
     return datetime.now(WIB).date().isoformat()
+
+
+def now_wib_str() -> str:
+    return datetime.now(WIB).strftime("%Y-%m-%d %H:%M WIB")
 
 
 def get_genai_client() -> genai.Client:
@@ -63,6 +69,13 @@ def get_genai_client() -> genai.Client:
 # ==============================================================================
 # 2. KONTRAK DATA (JSON SCHEMA VIA PYDANTIC)
 # ==============================================================================
+IntentEnum = Literal[
+    "pengeluaran",
+    "chat",
+    "rekap_hari",
+    "rekap_bulan",
+    "rekap_reimburse",
+]
 KategoriEnum = Literal[
     "Makan & Minum",
     "Transportasi & BBM",
@@ -117,39 +130,60 @@ class Transaksi(BaseModel):
     alasan_review: Optional[str] = Field(default=None)
 
 
-class DaftarTransaksi(BaseModel):
-    transaksi: list[Transaksi]
+class ResponRisa(BaseModel):
+    intent: IntentEnum = Field(
+        description=(
+            "Pilih 'pengeluaran' jika user melaporkan/memfoto/mengucapkan pengeluaran atau struk; "
+            "'rekap_hari' jika minta rekap hari ini; 'rekap_bulan' jika minta rekap bulan ini; "
+            "'rekap_reimburse' jika minta daftar reimburse/klaim kerja; "
+            "'chat' jika menyapa, ngobrol santai, atau bertanya hal umum."
+        )
+    )
+    balasan_chat: Optional[str] = Field(
+        default=None,
+        description="Diisi HANYA jika intent == 'chat'. Jawaban santai, hangat, ringkas dalam bahasa Indonesia sebagai Risa.",
+    )
+    transaksi: list[Transaksi] = Field(
+        default_factory=list,
+        description="Diisi HANYA jika intent == 'pengeluaran'.",
+    )
 
 
 def build_system_prompt(today_iso: str) -> str:
-    return f"""Kamu adalah mesin ekstraksi data pengeluaran yang ketat dan presisi.
-Tugasmu hanya membaca foto struk/kwitansi/bukti transfer atau teks chat, lalu mengembalikan JSON valid sesuai skema.
+    return f"""Kamu adalah Risa, asisten pribadi Aris Muhammad Rizal (santai, hangat, ringkas, pakai 'aku'/'kamu').
+Bidang kerja utama Aris: KUD Nomontang (tambang emas), Southern Archipelago, LSP EKI, dan Konsultansi pertambangan.
 Tanggal hari ini (WIB) adalah {today_iso}.
 
-ATURAN BACA ANGKA & TANGGAL:
-1. Nominal wajib berupa angka bulat (integer, tanpa "Rp", titik, atau koma). Contoh: 56k -> 56000.
-2. Ambil HANYA Total Akhir yang dibayar (termasuk PPN/PB1/service charge/biaya admin).
-   DILARANG mengambil Subtotal, Harga Satuan, Uang Tunai yang diberikan, atau Kembalian.
-3. Ubah semua tanggal ke format ISO YYYY-MM-DD dengan asumsi format lokal Indonesia (DD/MM/YYYY).
-   Jika input berupa teks chat tanpa tanggal eksplisit, gunakan tanggal hari ini ({today_iso}).
-4. Pada kwitansi tulisan tangan, cocokkan angka Rp dengan teks "Terbilang".
-5. Jika dalam 1 chat ada beberapa pengeluaran, pecah menjadi beberapa item dalam array "transaksi".
+TUGAS UTAMA (SMART INTENT ROUTER):
+1. Jika user menyapa (misal "hi risa", "halo"), ngobrol santai, minta ide, atau bertanya hal umum -> set intent = "chat", isi "balasan_chat" secara natural dan ringkas, dan kosongkan "transaksi" ([]).
+2. Jika user meminta rekap hari ini -> set intent = "rekap_hari".
+3. Jika user meminta rekap bulan ini / total pengeluaran -> set intent = "rekap_bulan".
+4. Jika user meminta daftar reimburse / biaya kerja yang belum diajukan -> set intent = "rekap_reimburse".
+5. Jika user mengirim foto struk/kwitansi/bukti transfer, pesan suara pengeluaran, atau teks transaksi -> set intent = "pengeluaran" dan ekstrak ke array "transaksi" dengan aturan ketat di bawah ini.
+
+ATURAN BACA ANGKA & TANGGAL (KHUSUS PENGELUARAN):
+- Nominal wajib angka bulat (integer, tanpa "Rp", titik, atau koma). Contoh: 56k -> 56000.
+- Ambil HANYA Total Akhir yang dibayar (termasuk PPN/PB1/service charge/biaya admin).
+  DILARANG mengambil Subtotal, Harga Satuan, Uang Tunai yang diberikan, atau Kembalian.
+- Ubah semua tanggal ke format ISO YYYY-MM-DD (asumsi lokal DD/MM/YYYY). Jika teks/suara tanpa tanggal eksplisit, gunakan {today_iso}.
+- Pada kwitansi tulisan tangan, cocokkan angka Rp dengan teks "Terbilang".
+- Jika dalam 1 pesan ada beberapa pengeluaran, pecah menjadi beberapa item di array "transaksi".
 
 ATURAN KLASIFIKASI:
-- Jika terkait KUD Nomontang / site / tambang / solar alat -> jenis "Kerja / Reimburse", proyek "KUD Nomontang", status_reimburse "Belum Diajukan".
-- Jika terkait Southern Archipelago / SGX / board -> proyek "Southern Archipelago".
-- Jika terkait LSP EKI / asesor / mengajar -> proyek "LSP EKI".
-- Jika terkait konsultansi -> proyek "Konsultansi".
+- KUD Nomontang / site / tambang / solar alat -> jenis "Kerja / Reimburse", proyek "KUD Nomontang", status_reimburse "Belum Diajukan".
+- Southern Archipelago / SGX / board -> jenis "Kerja / Reimburse", proyek "Southern Archipelago", status_reimburse "Belum Diajukan".
+- LSP EKI / asesor / mengajar -> jenis "Kerja / Reimburse", proyek "LSP EKI", status_reimburse "Belum Diajukan".
+- Konsultansi -> jenis "Kerja / Reimburse", proyek "Konsultansi", status_reimburse "Belum Diajukan".
 - Selain itu -> jenis "Pribadi", proyek "Pribadi", status_reimburse "Tidak Perlu".
 
 ATURAN ANTI-MENGARANG (WAJIB):
-- Jika tanggal, nama merchant/keterangan, metode bayar, atau nominal tidak ada, buram, terpotong, dicoret, atau angka Rp tidak cocok dengan teks Terbilang:
+- Jika tanggal, nama merchant/keterangan, metode bayar, atau nominal tidak ada, buram, terpotong, dicoret, atau angka Rp tidak cocok dengan Terbilang:
   -> Isi field tersebut dengan null (JANGAN menebak).
-  -> Wajib set "needs_review": true dan tulis alasannya di "alasan_review"."""
+  -> Set "needs_review": true dan tulis alasannya di "alasan_review"."""
 
 
 # ==============================================================================
-# 3. KONEKSI GOOGLE SHEETS
+# 3. KONEKSI & OPERASI GOOGLE SHEETS
 # ==============================================================================
 def get_worksheet():
     scopes = ["https://www.googleapis.com/auth/spreadsheets"]
@@ -227,6 +261,69 @@ def ambil_rekap_sheets(mode: str = "hari") -> str:
     return "\n".join(lines)
 
 
+def ambil_rekap_reimburse() -> str:
+    ws = get_worksheet()
+    rows = ws.get_all_values()
+    if len(rows) <= 1:
+        return "Belum ada transaksi reimburse yang tercatat."
+
+    by_proyek: dict[str, list[tuple[str, str, int, str]]] = defaultdict(list)
+    grand_total = 0
+    count = 0
+
+    for r in rows[1:]:
+        if len(r) < 9 or not r[0].strip():
+            continue
+        tgl = r[0].strip()
+        ket = r[2].strip()
+        jenis = r[4].strip()
+        proyek = r[5].strip() or "Lainnya"
+        nom = parse_nominal_cell(r[6])
+        metode = r[7].strip()
+        status = r[8].strip()
+
+        if jenis.lower().startswith("kerja") and status.lower() == "belum diajukan":
+            by_proyek[proyek].append((tgl, ket, nom, metode))
+            grand_total += nom
+            count += 1
+
+    if count == 0:
+        return "Semua pengeluaran Kerja / Reimburse sudah beres (tidak ada yang berstatus Belum Diajukan)."
+
+    lines = ["Daftar Reimburse Belum Diajukan:", ""]
+    for proyek, items in by_proyek.items():
+        subtotal = sum(x[2] for x in items)
+        lines.append(f"{proyek} — Subtotal {format_rp(subtotal)}")
+        for tgl, ket, nom, metode in items:
+            lines.append(f"  - [{tgl}] {ket}: {format_rp(nom)} ({metode})")
+        lines.append("")
+
+    lines.append(f"Total Siap Diajukan: {format_rp(grand_total)} ({count} transaksi)")
+    return "\n".join(lines)
+
+
+def hapus_transaksi_terakhir() -> str:
+    ws = get_worksheet()
+    col_a = ws.col_values(1)
+    last_row = len(col_a)
+    if last_row <= 1:
+        return "Belum ada transaksi yang bisa dihapus."
+
+    row_vals = ws.row_values(last_row)
+    tgl = row_vals[0] if len(row_vals) > 0 else "-"
+    ket = row_vals[2] if len(row_vals) > 2 else "-"
+    proyek = row_vals[5] if len(row_vals) > 5 else "-"
+    nom = format_rp(parse_nominal_cell(row_vals[6])) if len(row_vals) > 6 else "Rp0"
+
+    # Kosongkan kolom A dan C:K saja agar rumus otomatis Bulan di kolom B tetap aman
+    ws.update_acell(f"A{last_row}", "")
+    ws.update(range_name=f"C{last_row}:K{last_row}", values=[[""] * 9])
+    return (
+        f"Transaksi terakhir di baris {last_row} berhasil dihapus:\n"
+        f"[{tgl}] {ket} — {nom} ({proyek})"
+    )
+
+
 def cek_duplikat(ws, trx: Transaksi) -> bool:
     rows = ws.get_all_values()
     recent = rows[-20:] if len(rows) > 1 else []
@@ -281,19 +378,30 @@ def simpan_ke_sheets(daftar: list[Transaksi]) -> tuple[int, list[str]]:
 
 
 # ==============================================================================
-# 4. EKSTRAKSI MULTIMODAL VIA GEMINI API + GUARDRAIL
+# 4. SMART INTENT ROUTER + EKSTRAKSI MULTIMODAL (TEKS / FOTO / VOICE NOTE)
 # ==============================================================================
-def ekstrak_pengeluaran(
+def proses_dengan_gemini(
     teks: Optional[str] = None,
-    image_bytes: Optional[bytes] = None,
+    media_bytes: Optional[bytes] = None,
     mime_type: str = "image/jpeg",
-) -> list[Transaksi]:
+    is_voice: bool = False,
+) -> ResponRisa:
     client = get_genai_client()
     today_iso = today_wib_iso()
     contents = []
-    if image_bytes:
-        contents.append(types.Part.from_bytes(data=image_bytes, mime_type=mime_type))
-        contents.append(teks or "Ekstrak data pengeluaran dari foto struk/kwitansi ini.")
+
+    if media_bytes:
+        contents.append(types.Part.from_bytes(data=media_bytes, mime_type=mime_type))
+        if is_voice:
+            contents.append(
+                teks
+                or "Dengarkan pesan suara ini. Tentukan intent (pengeluaran, rekap, atau chat) dan ekstrak datanya sesuai aturan."
+            )
+        else:
+            contents.append(
+                teks
+                or "Lihat foto ini. Jika struk/kwitansi/bukti transfer, ekstrak pengeluaran dengan ketat; jika bukan, jawab sebagai chat."
+            )
     else:
         contents.append(teks or "")
 
@@ -303,19 +411,27 @@ def ekstrak_pengeluaran(
         config=types.GenerateContentConfig(
             system_instruction=build_system_prompt(today_iso),
             response_mime_type="application/json",
-            response_schema=DaftarTransaksi,
-            temperature=0.0,
+            response_schema=ResponRisa,
+            temperature=0.2,
         ),
     )
 
-    parsed = DaftarTransaksi.model_validate_json(response.text)
-    sumber_aktual: SumberEnum = "Foto Struk" if image_bytes else "Chat"
-    for item in parsed.transaksi:
-        item.sumber = sumber_aktual
-    return parsed.transaksi
+    parsed = ResponRisa.model_validate_json(response.text)
+    if parsed.intent == "pengeluaran":
+        sumber_aktual: SumberEnum = (
+            "Foto Struk" if (media_bytes and not is_voice) else "Chat"
+        )
+        for item in parsed.transaksi:
+            item.sumber = sumber_aktual
+            if is_voice:
+                note = (item.catatan or "").strip()
+                item.catatan = f"[Voice Note] {note}".strip()
+    return parsed
 
 
-def evaluasi_guardrail(daftar: list[Transaksi], force_save: bool = False) -> tuple[bool, list[str]]:
+def evaluasi_guardrail(
+    daftar: list[Transaksi], force_save: bool = False
+) -> tuple[bool, list[str]]:
     alasan = []
     for idx, trx in enumerate(daftar, start=1):
         if trx.needs_review and trx.alasan_review:
@@ -356,10 +472,13 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Maaf, bot ini bersifat pribadi.")
         return
     await update.message.reply_text(
-        "Halo! Risa (Vercel 24/7) siap bantu rekap pengeluaranmu.\n\n"
-        "- Kirim foto struk/transfer atau ketik pengeluaran (contoh: 'kopi 25k qris')\n"
-        "- Ketik 'rekap hari ini' atau /rekap\n"
-        "- Ketik 'rekap bulan ini' atau /rekapbulan"
+        "Halo! Risa v3 (Vercel 24/7) siap bantu.\n\n"
+        "- Ngobrol santai atau tanya apa saja langsung di chat\n"
+        "- Kirim foto struk, teks, atau Voice Note untuk catat pengeluaran\n"
+        "- /rekap — rekap hari ini\n"
+        "- /rekapbulan — rekap bulan ini\n"
+        "- /reimburse — daftar klaim kerja yang belum diajukan\n"
+        "- /undo — hapus transaksi terakhir"
     )
 
 
@@ -385,6 +504,28 @@ async def cmd_rekap_bulan(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"Gagal membaca Google Sheets: {repr(e)}")
 
 
+async def cmd_reimburse(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_authorized(update):
+        await update.message.reply_text("Maaf, bot ini bersifat pribadi.")
+        return
+    try:
+        await update.message.reply_text(ambil_rekap_reimburse())
+    except Exception as e:
+        logger.exception("Gagal membaca rekap reimburse")
+        await update.message.reply_text(f"Gagal membaca Google Sheets: {repr(e)}")
+
+
+async def cmd_undo(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_authorized(update):
+        await update.message.reply_text("Maaf, bot ini bersifat pribadi.")
+        return
+    try:
+        await update.message.reply_text(hapus_transaksi_terakhir())
+    except Exception as e:
+        logger.exception("Gagal menghapus transaksi terakhir")
+        await update.message.reply_text(f"Gagal menghapus transaksi: {repr(e)}")
+
+
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_authorized(update):
         await update.message.reply_text("Maaf, bot ini bersifat pribadi.")
@@ -394,40 +535,74 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     teks = (msg.text or msg.caption or "").strip()
     low = teks.lower()
 
-    if not msg.photo and low in {"halo", "hai", "hi", "hello", "p", "tes", "test", "risa"}:
-        await msg.reply_text(
-            "Halo! Aku Risa. Langsung kirim foto struk/chat pengeluaran, "
-            "atau ketik 'rekap hari ini' / 'rekap bulan ini' ya."
-        )
-        return
+    media_bytes = None
+    mime_type = "image/jpeg"
+    is_voice = False
 
-    if not msg.photo and any(k in low for k in ("rekap", "total pengeluaran", "ringkasan")):
-        mode = "bulan" if "bulan" in low else "hari"
-        try:
-            await msg.reply_text(ambil_rekap_sheets(mode=mode))
-        except Exception as e:
-            logger.exception("Gagal membaca rekap")
-            await msg.reply_text(f"Gagal membaca Google Sheets: {repr(e)}")
-        return
-
-    image_bytes = None
     if msg.photo:
         photo_file = await msg.photo[-1].get_file()
         buf = io.BytesIO()
         await photo_file.download_to_memory(buf)
-        image_bytes = buf.getvalue()
+        media_bytes = buf.getvalue()
+        mime_type = "image/jpeg"
+    elif msg.voice:
+        voice_file = await msg.voice.get_file()
+        buf = io.BytesIO()
+        await voice_file.download_to_memory(buf)
+        media_bytes = buf.getvalue()
+        mime_type = msg.voice.mime_type or "audio/ogg"
+        is_voice = True
+    elif msg.audio:
+        audio_file = await msg.audio.get_file()
+        buf = io.BytesIO()
+        await audio_file.download_to_memory(buf)
+        media_bytes = buf.getvalue()
+        mime_type = msg.audio.mime_type or "audio/mpeg"
+        is_voice = True
 
     try:
-        daftar = ekstrak_pengeluaran(teks=teks, image_bytes=image_bytes)
+        hasil = proses_dengan_gemini(
+            teks=teks,
+            media_bytes=media_bytes,
+            mime_type=mime_type,
+            is_voice=is_voice,
+        )
     except Exception as e:
-        logger.exception("Gagal mengekstrak pengeluaran")
-        await msg.reply_text(f"Gagal memproses data: {repr(e)}")
+        logger.exception("Gagal memproses pesan dengan Gemini")
+        await msg.reply_text(f"Maaf, Risa gagal memproses pesan ini: {repr(e)}")
         return
 
+    if hasil.intent == "chat":
+        await msg.reply_text(
+            hasil.balasan_chat or "Halo! Ada yang bisa Risa bantu hari ini?"
+        )
+        return
+
+    if hasil.intent == "rekap_hari":
+        try:
+            await msg.reply_text(ambil_rekap_sheets(mode="hari"))
+        except Exception as e:
+            await msg.reply_text(f"Gagal membaca Google Sheets: {repr(e)}")
+        return
+
+    if hasil.intent == "rekap_bulan":
+        try:
+            await msg.reply_text(ambil_rekap_sheets(mode="bulan"))
+        except Exception as e:
+            await msg.reply_text(f"Gagal membaca Google Sheets: {repr(e)}")
+        return
+
+    if hasil.intent == "rekap_reimburse":
+        try:
+            await msg.reply_text(ambil_rekap_reimburse())
+        except Exception as e:
+            await msg.reply_text(f"Gagal membaca Google Sheets: {repr(e)}")
+        return
+
+    daftar = hasil.transaksi
     if not daftar:
         await msg.reply_text(
-            "Tidak ada transaksi pengeluaran yang terdeteksi. "
-            "Kirim detail pengeluaran (misal: 'kopi 25k qris') atau ketik 'rekap bulan ini'."
+            "Risa belum menangkap detail pengeluarannya. Coba sebutkan item, nominal, dan metode bayarnya ya (misal: 'kopi 25k qris')."
         )
         return
 
@@ -461,21 +636,34 @@ def build_ptb_app() -> Application:
     ptb.add_handler(CommandHandler("start", cmd_start))
     ptb.add_handler(CommandHandler("rekap", cmd_rekap_hari))
     ptb.add_handler(CommandHandler("rekapbulan", cmd_rekap_bulan))
+    ptb.add_handler(CommandHandler("reimburse", cmd_reimburse))
+    ptb.add_handler(CommandHandler("undo", cmd_undo))
+    ptb.add_handler(CommandHandler("hapus", cmd_undo))
     ptb.add_handler(
-        MessageHandler((filters.TEXT | filters.PHOTO) & ~filters.COMMAND, handle_message)
+        MessageHandler(
+            (filters.TEXT | filters.PHOTO | filters.VOICE | filters.AUDIO)
+            & ~filters.COMMAND,
+            handle_message,
+        )
     )
     return ptb
 
 
 # ==============================================================================
-# 6. FASTAPI WEBHOOK SERVER UNTUK VERCEL SERVERLESS
+# 6. FASTAPI WEBHOOK & VERCEL CRON SERVER
 # ==============================================================================
 app = FastAPI()
 
 
 @app.get("/")
 async def healthcheck():
-    return {"status": "ok", "bot": "RisaGeminiBot", "host": "vercel"}
+    return {
+        "status": "ok",
+        "bot": "RisaGeminiBot",
+        "version": "v3",
+        "host": "vercel",
+        "time_wib": now_wib_str(),
+    }
 
 
 @app.post("/webhook")
@@ -494,3 +682,30 @@ async def telegram_webhook(
         update = Update.de_json(data, ptb_app.bot)
         await ptb_app.process_update(update)
     return {"ok": True}
+
+
+@app.get("/api/cron/daily-rekap")
+async def cron_daily_rekap(
+    authorization: Optional[str] = Header(default=None),
+    secret: Optional[str] = Query(default=None),
+):
+    # Terima request resmi dari Vercel Cron (Bearer CRON_SECRET) atau tes manual dengan ?secret=WEBHOOK_SECRET
+    if CRON_SECRET:
+        valid_cron = authorization == f"Bearer {CRON_SECRET}"
+        valid_manual = bool(WEBHOOK_SECRET and secret == WEBHOOK_SECRET)
+        if not (valid_cron or valid_manual):
+            raise HTTPException(status_code=401, detail="Unauthorized")
+
+    if not TELEGRAM_BOT_TOKEN or not ALLOWED_USER_ID:
+        raise HTTPException(
+            status_code=500, detail="TELEGRAM_BOT_TOKEN atau ALLOWED_USER_ID belum diatur"
+        )
+
+    ringkasan = ambil_rekap_sheets(mode="hari")
+    pesan = f"Laporan Malam Otomatis ({now_wib_str()}):\n\n{ringkasan}"
+
+    ptb_app = build_ptb_app()
+    async with ptb_app:
+        await ptb_app.bot.send_message(chat_id=ALLOWED_USER_ID, text=pesan)
+
+    return {"ok": True, "sent_to": ALLOWED_USER_ID, "time_wib": now_wib_str()}
