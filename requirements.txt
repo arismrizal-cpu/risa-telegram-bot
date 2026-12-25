@@ -1,0 +1,8 @@
+fastapi
+uvicorn
+python-telegram-bot
+google-genai
+pydantic
+gspread
+google-auth
+python-dotenv
