@@ -1,18 +1,16 @@
 """
-@RisaGeminiBot — Versi Google Cloud Run (Webhook 24/7)
-Arsitektur: Telegram Webhook -> FastAPI (Cloud Run) -> Whitelist -> Gemini API -> Guardrail -> Google Sheets
+@RisaGeminiBot — Versi Vercel Serverless (Webhook 24/7, Gratis Tanpa Kartu Kredit)
+Arsitektur: Telegram Webhook -> FastAPI (Vercel) -> Whitelist -> Gemini API -> Guardrail -> Google Sheets
 """
 
 import io
 import json
 import logging
 import os
-from contextlib import asynccontextmanager
-from datetime import date
+from datetime import datetime, timedelta, timezone
 from typing import Literal, Optional
 
 import gspread
-import uvicorn
 from dotenv import load_dotenv
 from fastapi import FastAPI, Header, HTTPException, Request
 from google import genai
@@ -43,14 +41,23 @@ GOOGLE_CREDENTIALS_JSON = os.getenv("GOOGLE_CREDENTIALS_JSON", "")
 SHEET_TAB_NAME = "Log Pengeluaran"
 GEMINI_MODEL = "gemini-3.5-flash-lite"
 REVIEW_AMOUNT_THRESHOLD = 1_000_000
+WIB = timezone(timedelta(hours=7))
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     level=logging.INFO,
 )
-logger = logging.getLogger("RisaCloudRun")
+logger = logging.getLogger("RisaVercel")
 
-genai_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
+
+def today_wib_iso() -> str:
+    return datetime.now(WIB).date().isoformat()
+
+
+def get_genai_client() -> genai.Client:
+    if not GEMINI_API_KEY:
+        raise RuntimeError("GEMINI_API_KEY belum diatur.")
+    return genai.Client(api_key=GEMINI_API_KEY)
 
 
 # ==============================================================================
@@ -117,7 +124,7 @@ class DaftarTransaksi(BaseModel):
 def build_system_prompt(today_iso: str) -> str:
     return f"""Kamu adalah mesin ekstraksi data pengeluaran yang ketat dan presisi.
 Tugasmu hanya membaca foto struk/kwitansi/bukti transfer atau teks chat, lalu mengembalikan JSON valid sesuai skema.
-Tanggal hari ini adalah {today_iso}.
+Tanggal hari ini (WIB) adalah {today_iso}.
 
 ATURAN BACA ANGKA & TANGGAL:
 1. Nominal wajib berupa angka bulat (integer, tanpa "Rp", titik, atau koma). Contoh: 56k -> 56000.
@@ -173,7 +180,7 @@ def ambil_rekap_sheets(mode: str = "hari") -> str:
     if len(rows) <= 1:
         return "Belum ada transaksi yang tercatat di Google Sheets."
 
-    today_iso = date.today().isoformat()
+    today_iso = today_wib_iso()
     this_month = today_iso[:7]
 
     matched = []
@@ -254,7 +261,7 @@ def simpan_ke_sheets(daftar: list[Transaksi]) -> tuple[int, list[str]]:
             skipped.append(f"{trx.keterangan} ({format_rp(trx.nominal or 0)})")
             continue
 
-        ws.update_acell(f"A{next_row}", trx.tanggal or date.today().isoformat())
+        ws.update_acell(f"A{next_row}", trx.tanggal or today_wib_iso())
         row_c_to_k = [
             trx.keterangan or "-",
             trx.kategori,
@@ -281,10 +288,8 @@ def ekstrak_pengeluaran(
     image_bytes: Optional[bytes] = None,
     mime_type: str = "image/jpeg",
 ) -> list[Transaksi]:
-    if not genai_client:
-        raise RuntimeError("GEMINI_API_KEY belum diatur.")
-
-    today_iso = date.today().isoformat()
+    client = get_genai_client()
+    today_iso = today_wib_iso()
     contents = []
     if image_bytes:
         contents.append(types.Part.from_bytes(data=image_bytes, mime_type=mime_type))
@@ -292,7 +297,7 @@ def ekstrak_pengeluaran(
     else:
         contents.append(teks or "")
 
-    response = genai_client.models.generate_content(
+    response = client.models.generate_content(
         model=GEMINI_MODEL,
         contents=contents,
         config=types.GenerateContentConfig(
@@ -310,7 +315,7 @@ def ekstrak_pengeluaran(
     return parsed.transaksi
 
 
-def evaluasi_guardrail(daftar: list[Transaksi]) -> tuple[bool, list[str]]:
+def evaluasi_guardrail(daftar: list[Transaksi], force_save: bool = False) -> tuple[bool, list[str]]:
     alasan = []
     for idx, trx in enumerate(daftar, start=1):
         if trx.needs_review and trx.alasan_review:
@@ -319,9 +324,9 @@ def evaluasi_guardrail(daftar: list[Transaksi]) -> tuple[bool, list[str]]:
             alasan.append(f"Item {idx}: nominal kosong/tidak valid.")
         if not trx.metode_bayar:
             alasan.append(f"Item {idx}: metode bayar belum disebutkan.")
-        if trx.nominal and trx.nominal >= REVIEW_AMOUNT_THRESHOLD:
+        if not force_save and trx.nominal and trx.nominal >= REVIEW_AMOUNT_THRESHOLD:
             alasan.append(
-                f"Item {idx}: nominal besar ({format_rp(trx.nominal)}), perlu konfirmasi."
+                f"Item {idx}: nominal besar ({format_rp(trx.nominal)}), tambahkan kata 'konfirmasi' untuk menyimpan."
             )
     return (len(alasan) > 0), alasan
 
@@ -351,8 +356,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Maaf, bot ini bersifat pribadi.")
         return
     await update.message.reply_text(
-        "Halo! Risa (Cloud Run 24/7) siap bantu rekap pengeluaranmu.\n\n"
-        "- Kirim foto struk/transfer atau ketik pengeluaran\n"
+        "Halo! Risa (Vercel 24/7) siap bantu rekap pengeluaranmu.\n\n"
+        "- Kirim foto struk/transfer atau ketik pengeluaran (contoh: 'kopi 25k qris')\n"
         "- Ketik 'rekap hari ini' atau /rekap\n"
         "- Ketik 'rekap bulan ini' atau /rekapbulan"
     )
@@ -405,44 +410,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await msg.reply_text(f"Gagal membaca Google Sheets: {repr(e)}")
         return
 
-    pending: Optional[list[Transaksi]] = context.user_data.get("pending")
-    if pending and not msg.photo and teks:
-        if low in {"batal", "cancel", "tidak"}:
-            context.user_data.pop("pending", None)
-            await msg.reply_text("Oke, transaksi tertunda dibatalkan.")
-            return
-
-        metode_map = {
-            "qris": "QRIS",
-            "cash": "Cash",
-            "tunai": "Cash",
-            "transfer": "Transfer Bank",
-            "debit": "Kartu Kredit / Debit",
-            "kredit": "Kartu Kredit / Debit",
-            "ewallet": "E-Wallet",
-            "e-wallet": "E-Wallet",
-            "gopay": "E-Wallet",
-            "ovo": "E-Wallet",
-            "dana": "E-Wallet",
-        }
-        matched_metode = next(
-            (val for key, val in metode_map.items() if key in low), None
-        )
-
-        if matched_metode or low in {"ya", "ok", "oke", "simpan", "lanjut"}:
-            for t in pending:
-                if matched_metode and not t.metode_bayar:
-                    t.metode_bayar = matched_metode
-                if not t.tanggal:
-                    t.tanggal = date.today().isoformat()
-            saved, skipped = simpan_ke_sheets(pending)
-            context.user_data.pop("pending", None)
-            reply = f"Tersimpan {saved} transaksi ke Google Sheets:\n{format_ringkasan(pending)}"
-            if skipped:
-                reply += f"\n\nDilewati (duplikat): {', '.join(skipped)}"
-            await msg.reply_text(reply)
-            return
-
     image_bytes = None
     if msg.photo:
         photo_file = await msg.photo[-1].get_file()
@@ -450,12 +417,11 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await photo_file.download_to_memory(buf)
         image_bytes = buf.getvalue()
 
-    await msg.reply_text("Sebentar, Risa baca datanya dulu...")
     try:
         daftar = ekstrak_pengeluaran(teks=teks, image_bytes=image_bytes)
     except Exception as e:
         logger.exception("Gagal mengekstrak pengeluaran")
-        await msg.reply_text(f"Gagal memproses data: {e}")
+        await msg.reply_text(f"Gagal memproses data: {repr(e)}")
         return
 
     if not daftar:
@@ -465,77 +431,66 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    perlu_konfirmasi, alasan = evaluasi_guardrail(daftar)
+    force_save = "konfirmasi" in low
+    perlu_konfirmasi, alasan = evaluasi_guardrail(daftar, force_save=force_save)
     if perlu_konfirmasi:
-        context.user_data["pending"] = daftar
         alasan_txt = "\n".join(f"- {a}" for a in alasan)
         await msg.reply_text(
-            f"Risa butuh konfirmasi dulu sebelum simpan:\n\n"
+            f"Risa belum simpan dulu karena ada info yang perlu dilengkapi:\n\n"
             f"{format_ringkasan(daftar)}\n\n"
             f"Catatan guardrail:\n{alasan_txt}\n\n"
-            f"Balas metode bayarnya (misal: QRIS / Cash / Transfer), ketik 'simpan' untuk lanjut, atau 'batal'."
+            f"Kirim ulang dengan info lengkap ya (misal: 'kopi 25k qris' atau tambahkan kata 'konfirmasi' untuk nominal >= Rp1 juta)."
         )
         return
 
-    saved, skipped = simpan_ke_sheets(daftar)
+    try:
+        saved, skipped = simpan_ke_sheets(daftar)
+    except Exception as e:
+        logger.exception("Gagal menyimpan ke Google Sheets")
+        await msg.reply_text(f"Gagal menyimpan ke Google Sheets: {repr(e)}")
+        return
+
     reply = f"Berhasil dicatat ({saved} transaksi):\n{format_ringkasan(daftar)}"
     if skipped:
         reply += f"\n\nDilewati (terdeteksi duplikat): {', '.join(skipped)}"
     await msg.reply_text(reply)
 
 
-# ==============================================================================
-# 6. FASTAPI WEBHOOK SERVER UNTUK GOOGLE CLOUD RUN
-# ==============================================================================
-ptb_app = (
-    Application.builder().token(TELEGRAM_BOT_TOKEN).updater(None).build()
-    if TELEGRAM_BOT_TOKEN
-    else None
-)
-if ptb_app:
-    ptb_app.add_handler(CommandHandler("start", cmd_start))
-    ptb_app.add_handler(CommandHandler("rekap", cmd_rekap_hari))
-    ptb_app.add_handler(CommandHandler("rekapbulan", cmd_rekap_bulan))
-    ptb_app.add_handler(
+def build_ptb_app() -> Application:
+    ptb = Application.builder().token(TELEGRAM_BOT_TOKEN).updater(None).build()
+    ptb.add_handler(CommandHandler("start", cmd_start))
+    ptb.add_handler(CommandHandler("rekap", cmd_rekap_hari))
+    ptb.add_handler(CommandHandler("rekapbulan", cmd_rekap_bulan))
+    ptb.add_handler(
         MessageHandler((filters.TEXT | filters.PHOTO) & ~filters.COMMAND, handle_message)
     )
+    return ptb
 
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    if ptb_app:
-        await ptb_app.initialize()
-        await ptb_app.start()
-    yield
-    if ptb_app:
-        await ptb_app.stop()
-        await ptb_app.shutdown()
+# ==============================================================================
+# 6. FASTAPI WEBHOOK SERVER UNTUK VERCEL SERVERLESS
+# ==============================================================================
+app = FastAPI()
 
 
-web_app = FastAPI(lifespan=lifespan)
-
-
-@web_app.get("/")
+@app.get("/")
 async def healthcheck():
-    return {"status": "ok", "bot": "RisaGeminiBot"}
+    return {"status": "ok", "bot": "RisaGeminiBot", "host": "vercel"}
 
 
-@web_app.post("/webhook")
+@app.post("/webhook")
 async def telegram_webhook(
     request: Request,
     x_telegram_bot_api_secret_token: Optional[str] = Header(default=None),
 ):
     if WEBHOOK_SECRET and x_telegram_bot_api_secret_token != WEBHOOK_SECRET:
         raise HTTPException(status_code=403, detail="Forbidden")
-    if not ptb_app:
+    if not TELEGRAM_BOT_TOKEN:
         raise HTTPException(status_code=500, detail="TELEGRAM_BOT_TOKEN belum diatur")
 
     data = await request.json()
-    update = Update.de_json(data, ptb_app.bot)
-    await ptb_app.process_update(update)
+    ptb_app = build_ptb_app()
+    async with ptb_app:
+        update = Update.de_json(data, ptb_app.bot)
+        await ptb_app.process_update(update)
     return {"ok": True}
-
-
-if __name__ == "__main__":
-    port = int(os.getenv("PORT", "8080"))
-    uvicorn.run(web_app, host="0.0.0.0", port=port)
