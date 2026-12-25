@@ -1,6 +1,6 @@
 """
-@RisaGeminiBot — Versi 3 (Vercel Serverless + Smart Intent Router + Voice Note + /undo + /reimburse + Daily Cron 21.00 WIB)
-Arsitektur: Telegram Webhook -> FastAPI (Vercel) -> Whitelist -> Gemini Multimodal -> Guardrail -> Google Sheets
+@RisaGeminiBot — Versi 4 (Vercel Serverless + Memori Obrolan + Catatan/To-Do List + Voice Note + Pengeluaran + Cron 21.00 WIB)
+Arsitektur: Telegram Webhook -> FastAPI (Vercel) -> Whitelist -> Memori Sheets -> Gemini Multimodal -> Guardrail -> Google Sheets
 """
 
 import io
@@ -40,16 +40,22 @@ WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "")
 CRON_SECRET = os.getenv("CRON_SECRET", "")
 GOOGLE_CREDENTIALS_FILE = os.getenv("GOOGLE_CREDENTIALS_FILE", "credentials.json")
 GOOGLE_CREDENTIALS_JSON = os.getenv("GOOGLE_CREDENTIALS_JSON", "")
-SHEET_TAB_NAME = "Log Pengeluaran"
+
+SHEET_TAB_PENGELUARAN = "Log Pengeluaran"
+SHEET_TAB_MEMORI = "Memori Chat"
+SHEET_TAB_TUGAS = "Tugas & Catatan"
+
 GEMINI_MODEL = "gemini-3.5-flash-lite"
 REVIEW_AMOUNT_THRESHOLD = 1_000_000
+MAX_MEMORY_TURNS = 10  # 10 pesan terakhir (5 pasang user-Risa) dikirim ke Gemini
+MAX_MEMORY_ROWS = 120  # Batas baris log memori di Sheets agar tetap cepat
 WIB = timezone(timedelta(hours=7))
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     level=logging.INFO,
 )
-logger = logging.getLogger("RisaVercelV3")
+logger = logging.getLogger("RisaVercelV4")
 
 
 def today_wib_iso() -> str:
@@ -75,6 +81,9 @@ IntentEnum = Literal[
     "rekap_hari",
     "rekap_bulan",
     "rekap_reimburse",
+    "tambah_tugas",
+    "lihat_tugas",
+    "selesai_tugas",
 ]
 KategoriEnum = Literal[
     "Makan & Minum",
@@ -130,13 +139,26 @@ class Transaksi(BaseModel):
     alasan_review: Optional[str] = Field(default=None)
 
 
+class TugasItem(BaseModel):
+    judul: str = Field(description="Ringkasan tugas atau catatan yang perlu diingat.")
+    proyek: ProyekEnum = Field(default="Pribadi")
+    tenggat: Optional[str] = Field(
+        default=None,
+        description="Format ISO YYYY-MM-DD jika user menyebut jadwal/tenggat (misal besok/tanggal tertentu), atau null jika tidak ada.",
+    )
+
+
 class ResponRisa(BaseModel):
     intent: IntentEnum = Field(
         description=(
-            "Pilih 'pengeluaran' jika user melaporkan/memfoto/mengucapkan pengeluaran atau struk; "
-            "'rekap_hari' jika minta rekap hari ini; 'rekap_bulan' jika minta rekap bulan ini; "
+            "'pengeluaran' jika melaporkan/memfoto/mengucapkan pengeluaran atau struk; "
+            "'rekap_hari' jika minta rekap pengeluaran hari ini; "
+            "'rekap_bulan' jika minta rekap pengeluaran bulan ini; "
             "'rekap_reimburse' jika minta daftar reimburse/klaim kerja; "
-            "'chat' jika menyapa, ngobrol santai, atau bertanya hal umum."
+            "'tambah_tugas' jika user meminta mencatat tugas, to-do, pengingat, atau catatan kerja/pribadi; "
+            "'lihat_tugas' jika user menanyakan daftar tugas/catatan yang belum selesai; "
+            "'selesai_tugas' jika user menyatakan suatu tugas sudah selesai/beres; "
+            "'chat' jika menyapa, ngobrol santai, melanjutkan diskusi sebelumnya, atau bertanya hal umum."
         )
     )
     balasan_chat: Optional[str] = Field(
@@ -147,19 +169,39 @@ class ResponRisa(BaseModel):
         default_factory=list,
         description="Diisi HANYA jika intent == 'pengeluaran'.",
     )
+    tugas_baru: list[TugasItem] = Field(
+        default_factory=list,
+        description="Diisi HANYA jika intent == 'tambah_tugas'.",
+    )
+    selesai_tugas_id: Optional[int] = Field(
+        default=None,
+        description="Diisi HANYA jika intent == 'selesai_tugas': nomor ID tugas dari daftar tugas aktif yang dimaksud user.",
+    )
 
 
-def build_system_prompt(today_iso: str) -> str:
+def build_system_prompt(
+    today_iso: str, riwayat_chat: str, daftar_tugas_aktif: str
+) -> str:
     return f"""Kamu adalah Risa, asisten pribadi Aris Muhammad Rizal (santai, hangat, ringkas, pakai 'aku'/'kamu').
 Bidang kerja utama Aris: KUD Nomontang (tambang emas), Southern Archipelago, LSP EKI, dan Konsultansi pertambangan.
 Tanggal hari ini (WIB) adalah {today_iso}.
 
+RIWAYAT OBROLAN TERAKHIR (Gunakan agar nyambung dengan konteks sebelumnya):
+{riwayat_chat or "(Belum ada riwayat obrolan sebelumnya)"}
+
+DAFTAR TUGAS & CATATAN AKTIF SAAT INI:
+{daftar_tugas_aktif or "(Belum ada tugas aktif)"}
+
 TUGAS UTAMA (SMART INTENT ROUTER):
-1. Jika user menyapa (misal "hi risa", "halo"), ngobrol santai, minta ide, atau bertanya hal umum -> set intent = "chat", isi "balasan_chat" secara natural dan ringkas, dan kosongkan "transaksi" ([]).
-2. Jika user meminta rekap hari ini -> set intent = "rekap_hari".
-3. Jika user meminta rekap bulan ini / total pengeluaran -> set intent = "rekap_bulan".
-4. Jika user meminta daftar reimburse / biaya kerja yang belum diajukan -> set intent = "rekap_reimburse".
-5. Jika user mengirim foto struk/kwitansi/bukti transfer, pesan suara pengeluaran, atau teks transaksi -> set intent = "pengeluaran" dan ekstrak ke array "transaksi" dengan aturan ketat di bawah ini.
+1. Menyapa, ngobrol santai, diskusi lanjutan dari riwayat obrolan, atau bertanya hal umum -> intent = "chat", isi "balasan_chat" secara natural & ringkas.
+2. Minta rekap pengeluaran hari ini -> intent = "rekap_hari".
+3. Minta rekap pengeluaran bulan ini / total pengeluaran -> intent = "rekap_bulan".
+4. Minta daftar reimburse / biaya kerja yang belum diajukan -> intent = "rekap_reimburse".
+5. Minta mencatat tugas, to-do, follow-up, pengingat, atau catatan cepat -> intent = "tambah_tugas", isi array "tugas_baru".
+   (Jika user bilang "besok", hitung tanggal besok berdasarkan {today_iso}.)
+6. Minta melihat daftar tugas / catatan aktif -> intent = "lihat_tugas".
+7. Menyatakan suatu tugas sudah selesai/beres/kelar -> intent = "selesai_tugas", cocokkan dengan daftar tugas aktif di atas dan isi "selesai_tugas_id" (integer ID).
+8. Mengirim foto struk/kwitansi/bukti transfer, pesan suara pengeluaran, atau teks transaksi -> intent = "pengeluaran", isi array "transaksi" sesuai aturan ketat di bawah.
 
 ATURAN BACA ANGKA & TANGGAL (KHUSUS PENGELUARAN):
 - Nominal wajib angka bulat (integer, tanpa "Rp", titik, atau koma). Contoh: 56k -> 56000.
@@ -169,23 +211,23 @@ ATURAN BACA ANGKA & TANGGAL (KHUSUS PENGELUARAN):
 - Pada kwitansi tulisan tangan, cocokkan angka Rp dengan teks "Terbilang".
 - Jika dalam 1 pesan ada beberapa pengeluaran, pecah menjadi beberapa item di array "transaksi".
 
-ATURAN KLASIFIKASI:
-- KUD Nomontang / site / tambang / solar alat -> jenis "Kerja / Reimburse", proyek "KUD Nomontang", status_reimburse "Belum Diajukan".
-- Southern Archipelago / SGX / board -> jenis "Kerja / Reimburse", proyek "Southern Archipelago", status_reimburse "Belum Diajukan".
-- LSP EKI / asesor / mengajar -> jenis "Kerja / Reimburse", proyek "LSP EKI", status_reimburse "Belum Diajukan".
-- Konsultansi -> jenis "Kerja / Reimburse", proyek "Konsultansi", status_reimburse "Belum Diajukan".
-- Selain itu -> jenis "Pribadi", proyek "Pribadi", status_reimburse "Tidak Perlu".
+ATURAN KLASIFIKASI PROYEK (PENGELUARAN & TUGAS):
+- KUD Nomontang / site / tambang / solar alat / RKAB -> proyek "KUD Nomontang" (untuk pengeluaran: jenis "Kerja / Reimburse", status_reimburse "Belum Diajukan").
+- Southern Archipelago / SGX / board -> proyek "Southern Archipelago" (pengeluaran: jenis "Kerja / Reimburse", status_reimburse "Belum Diajukan").
+- LSP EKI / asesor / mengajar -> proyek "LSP EKI" (pengeluaran: jenis "Kerja / Reimburse", status_reimburse "Belum Diajukan").
+- Konsultansi -> proyek "Konsultansi" (pengeluaran: jenis "Kerja / Reimburse", status_reimburse "Belum Diajukan").
+- Selain itu -> proyek "Pribadi" (pengeluaran: jenis "Pribadi", status_reimburse "Tidak Perlu").
 
-ATURAN ANTI-MENGARANG (WAJIB):
+ATURAN ANTI-MENGARANG (WAJIB UNTUK PENGELUARAN):
 - Jika tanggal, nama merchant/keterangan, metode bayar, atau nominal tidak ada, buram, terpotong, dicoret, atau angka Rp tidak cocok dengan Terbilang:
   -> Isi field tersebut dengan null (JANGAN menebak).
   -> Set "needs_review": true dan tulis alasannya di "alasan_review"."""
 
 
 # ==============================================================================
-# 3. KONEKSI & OPERASI GOOGLE SHEETS
+# 3. KONEKSI & OPERASI GOOGLE SHEETS (PENGELUARAN, MEMORI CHAT, TUGAS)
 # ==============================================================================
-def get_worksheet():
+def get_spreadsheet():
     scopes = ["https://www.googleapis.com/auth/spreadsheets"]
     if GOOGLE_CREDENTIALS_JSON:
         info = json.loads(GOOGLE_CREDENTIALS_JSON)
@@ -195,8 +237,16 @@ def get_worksheet():
             GOOGLE_CREDENTIALS_FILE, scopes=scopes
         )
     gc = gspread.authorize(creds)
-    sh = gc.open_by_key(SPREADSHEET_ID)
-    return sh.worksheet(SHEET_TAB_NAME)
+    return gc.open_by_key(SPREADSHEET_ID)
+
+
+def get_or_create_worksheet(sh, title: str, headers: list[str]):
+    try:
+        return sh.worksheet(title)
+    except gspread.WorksheetNotFound:
+        ws = sh.add_worksheet(title=title, rows=300, cols=max(len(headers), 6))
+        ws.append_row(headers)
+        return ws
 
 
 def parse_nominal_cell(val: str) -> int:
@@ -208,8 +258,144 @@ def format_rp(amount: int) -> str:
     return f"Rp{amount:,}".replace(",", ".")
 
 
-def ambil_rekap_sheets(mode: str = "hari") -> str:
-    ws = get_worksheet()
+# --- A. MEMORI OBROLAN ---
+def ambil_memori_chat(sh, limit: int = MAX_MEMORY_TURNS) -> str:
+    ws = get_or_create_worksheet(sh, SHEET_TAB_MEMORI, ["Waktu WIB", "Role", "Pesan"])
+    rows = ws.get_all_values()
+    if len(rows) <= 1:
+        return ""
+    recent = rows[1:][-limit:]
+    lines = []
+    for r in recent:
+        if len(r) >= 3 and r[2].strip():
+            role = "Aris" if r[1].strip().lower() == "user" else "Risa"
+            lines.append(f"[{r[0]}] {role}: {r[2]}")
+    return "\n".join(lines)
+
+
+def simpan_memori_chat(sh, user_text: str, bot_reply: str) -> None:
+    ws = get_or_create_worksheet(sh, SHEET_TAB_MEMORI, ["Waktu WIB", "Role", "Pesan"])
+    ts = now_wib_str()
+    u_clean = (user_text or "").strip()[:1200]
+    b_clean = (bot_reply or "").strip()[:1200]
+    new_rows = []
+    if u_clean:
+        new_rows.append([ts, "user", u_clean])
+    if b_clean:
+        new_rows.append([ts, "risa", b_clean])
+    if new_rows:
+        ws.append_rows(new_rows, value_input_option="RAW")
+
+    # Jaga ukuran tab memori tetap ringkas agar pembacaan selalu cepat
+    all_vals = ws.col_values(1)
+    if len(all_vals) > MAX_MEMORY_ROWS + 1:
+        excess = len(all_vals) - (MAX_MEMORY_ROWS + 1)
+        ws.delete_rows(2, 1 + excess)
+
+
+def reset_memori_chat(sh) -> str:
+    ws = get_or_create_worksheet(sh, SHEET_TAB_MEMORI, ["Waktu WIB", "Role", "Pesan"])
+    ws.clear()
+    ws.append_row(["Waktu WIB", "Role", "Pesan"])
+    return "Memori obrolan sudah dibersihkan. Kita mulai dari awal lagi ya!"
+
+
+# --- B. CATATAN & TO-DO LIST ---
+TUGAS_HEADERS = [
+    "ID",
+    "Tanggal Dibuat",
+    "Judul / Isi",
+    "Proyek / Kategori",
+    "Tenggat",
+    "Status",
+]
+
+
+def ambil_tugas_aktif_mentah(sh) -> list[dict]:
+    ws = get_or_create_worksheet(sh, SHEET_TAB_TUGAS, TUGAS_HEADERS)
+    rows = ws.get_all_values()
+    aktif = []
+    for idx, r in enumerate(rows[1:], start=2):
+        if len(r) < 6 or not r[0].strip():
+            continue
+        if r[5].strip().lower() == "aktif":
+            aktif.append(
+                {
+                    "row": idx,
+                    "id": int(r[0]) if r[0].isdigit() else idx - 1,
+                    "dibuat": r[1].strip(),
+                    "judul": r[2].strip(),
+                    "proyek": r[3].strip(),
+                    "tenggat": r[4].strip(),
+                    "status": r[5].strip(),
+                }
+            )
+    return aktif
+
+
+def format_daftar_tugas(aktif: list[dict], untuk_prompt: bool = False) -> str:
+    if not aktif:
+        return "" if untuk_prompt else "Tidak ada tugas/catatan aktif saat ini."
+
+    today_iso = today_wib_iso()
+    lines = [] if untuk_prompt else ["Daftar Tugas & Catatan Aktif:", ""]
+    for t in aktif:
+        tenggat_str = ""
+        if t["tenggat"]:
+            if t["tenggat"] < today_iso:
+                tenggat_str = f" | LEWAT TENGGAT ({t['tenggat']})"
+            elif t["tenggat"] == today_iso:
+                tenggat_str = f" | HARI INI ({t['tenggat']})"
+            else:
+                tenggat_str = f" | Tenggat: {t['tenggat']}"
+        lines.append(f"#{t['id']} [{t['proyek']}] {t['judul']}{tenggat_str}")
+
+    if not untuk_prompt:
+        lines.append("")
+        lines.append("Ketik '/selesai <nomor>' atau bilang 'tugas nomor X selesai' untuk menandai beres.")
+    return "\n".join(lines)
+
+
+def tambah_tugas_ke_sheets(sh, items: list[TugasItem]) -> str:
+    ws = get_or_create_worksheet(sh, SHEET_TAB_TUGAS, TUGAS_HEADERS)
+    col_id = ws.col_values(1)
+    max_id = 0
+    for val in col_id[1:]:
+        if val.strip().isdigit():
+            max_id = max(max_id, int(val.strip()))
+
+    today_iso = today_wib_iso()
+    rows_to_add = []
+    lines = ["Tugas/catatan berhasil disimpan:", ""]
+
+    for item in items:
+        max_id += 1
+        tenggat = item.tenggat or ""
+        rows_to_add.append(
+            [max_id, today_iso, item.judul, item.proyek, tenggat, "Aktif"]
+        )
+        t_info = f" (Tenggat: {tenggat})" if tenggat else ""
+        lines.append(f"#{max_id} [{item.proyek}] {item.judul}{t_info}")
+
+    ws.append_rows(rows_to_add, value_input_option="RAW")
+    return "\n".join(lines)
+
+
+def tandai_tugas_selesai(sh, task_id: int) -> str:
+    ws = get_or_create_worksheet(sh, SHEET_TAB_TUGAS, TUGAS_HEADERS)
+    rows = ws.get_all_values()
+    for idx, r in enumerate(rows[1:], start=2):
+        if len(r) >= 6 and r[0].strip() == str(task_id):
+            if r[5].strip().lower() == "selesai":
+                return f"Tugas #{task_id} ({r[2]}) memang sudah berstatus Selesai."
+            ws.update_acell(f"F{idx}", "Selesai")
+            return f"Mantap! Tugas #{task_id} ditandai Selesai:\n[{r[3]}] {r[2]}"
+    return f"Tugas dengan nomor #{task_id} tidak ditemukan. Ketik /tugas untuk cek daftar nomor aktif."
+
+
+# --- C. PENGELUARAN & REIMBURSE ---
+def ambil_rekap_sheets(sh, mode: str = "hari") -> str:
+    ws = sh.worksheet(SHEET_TAB_PENGELUARAN)
     rows = ws.get_all_values()
     if len(rows) <= 1:
         return "Belum ada transaksi yang tercatat di Google Sheets."
@@ -261,8 +447,8 @@ def ambil_rekap_sheets(mode: str = "hari") -> str:
     return "\n".join(lines)
 
 
-def ambil_rekap_reimburse() -> str:
-    ws = get_worksheet()
+def ambil_rekap_reimburse(sh) -> str:
+    ws = sh.worksheet(SHEET_TAB_PENGELUARAN)
     rows = ws.get_all_values()
     if len(rows) <= 1:
         return "Belum ada transaksi reimburse yang tercatat."
@@ -302,8 +488,8 @@ def ambil_rekap_reimburse() -> str:
     return "\n".join(lines)
 
 
-def hapus_transaksi_terakhir() -> str:
-    ws = get_worksheet()
+def hapus_transaksi_terakhir(sh) -> str:
+    ws = sh.worksheet(SHEET_TAB_PENGELUARAN)
     col_a = ws.col_values(1)
     last_row = len(col_a)
     if last_row <= 1:
@@ -343,8 +529,8 @@ def cek_duplikat(ws, trx: Transaksi) -> bool:
     return False
 
 
-def simpan_ke_sheets(daftar: list[Transaksi]) -> tuple[int, list[str]]:
-    ws = get_worksheet()
+def simpan_ke_sheets(sh, daftar: list[Transaksi]) -> tuple[int, list[str]]:
+    ws = sh.worksheet(SHEET_TAB_PENGELUARAN)
     col_a = ws.col_values(1)
     next_row = len(col_a) + 1
     if next_row < 2:
@@ -381,6 +567,8 @@ def simpan_ke_sheets(daftar: list[Transaksi]) -> tuple[int, list[str]]:
 # 4. SMART INTENT ROUTER + EKSTRAKSI MULTIMODAL (TEKS / FOTO / VOICE NOTE)
 # ==============================================================================
 def proses_dengan_gemini(
+    riwayat_chat: str,
+    daftar_tugas_aktif: str,
     teks: Optional[str] = None,
     media_bytes: Optional[bytes] = None,
     mime_type: str = "image/jpeg",
@@ -395,7 +583,7 @@ def proses_dengan_gemini(
         if is_voice:
             contents.append(
                 teks
-                or "Dengarkan pesan suara ini. Tentukan intent (pengeluaran, rekap, atau chat) dan ekstrak datanya sesuai aturan."
+                or "Dengarkan pesan suara ini. Tentukan intent (pengeluaran, tambah_tugas, lihat_tugas, selesai_tugas, rekap, atau chat) dan ekstrak datanya sesuai aturan."
             )
         else:
             contents.append(
@@ -409,7 +597,9 @@ def proses_dengan_gemini(
         model=GEMINI_MODEL,
         contents=contents,
         config=types.GenerateContentConfig(
-            system_instruction=build_system_prompt(today_iso),
+            system_instruction=build_system_prompt(
+                today_iso, riwayat_chat, daftar_tugas_aktif
+            ),
             response_mime_type="application/json",
             response_schema=ResponRisa,
             temperature=0.2,
@@ -472,13 +662,16 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Maaf, bot ini bersifat pribadi.")
         return
     await update.message.reply_text(
-        "Halo! Risa v3 (Vercel 24/7) siap bantu.\n\n"
-        "- Ngobrol santai atau tanya apa saja langsung di chat\n"
-        "- Kirim foto struk, teks, atau Voice Note untuk catat pengeluaran\n"
-        "- /rekap — rekap hari ini\n"
-        "- /rekapbulan — rekap bulan ini\n"
+        "Halo! Risa v4 (Vercel 24/7 + Memori + Tugas) siap bantu.\n\n"
+        "- Ngobrol santai atau lanjutkan diskusi sebelumnya (aku ingat 10 pesan terakhir)\n"
+        "- Kirim foto struk, teks, atau Voice Note untuk catat pengeluaran / tugas\n"
+        "- /rekap — rekap pengeluaran hari ini\n"
+        "- /rekapbulan — rekap pengeluaran bulan ini\n"
         "- /reimburse — daftar klaim kerja yang belum diajukan\n"
-        "- /undo — hapus transaksi terakhir"
+        "- /undo — hapus transaksi terakhir\n"
+        "- /tugas — lihat daftar tugas & catatan aktif\n"
+        "- /selesai <nomor> — tandai tugas selesai\n"
+        "- /resetmemori — bersihkan memori obrolan"
     )
 
 
@@ -487,7 +680,8 @@ async def cmd_rekap_hari(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Maaf, bot ini bersifat pribadi.")
         return
     try:
-        await update.message.reply_text(ambil_rekap_sheets(mode="hari"))
+        sh = get_spreadsheet()
+        await update.message.reply_text(ambil_rekap_sheets(sh, mode="hari"))
     except Exception as e:
         logger.exception("Gagal membaca rekap harian")
         await update.message.reply_text(f"Gagal membaca Google Sheets: {repr(e)}")
@@ -498,7 +692,8 @@ async def cmd_rekap_bulan(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Maaf, bot ini bersifat pribadi.")
         return
     try:
-        await update.message.reply_text(ambil_rekap_sheets(mode="bulan"))
+        sh = get_spreadsheet()
+        await update.message.reply_text(ambil_rekap_sheets(sh, mode="bulan"))
     except Exception as e:
         logger.exception("Gagal membaca rekap bulanan")
         await update.message.reply_text(f"Gagal membaca Google Sheets: {repr(e)}")
@@ -509,7 +704,8 @@ async def cmd_reimburse(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Maaf, bot ini bersifat pribadi.")
         return
     try:
-        await update.message.reply_text(ambil_rekap_reimburse())
+        sh = get_spreadsheet()
+        await update.message.reply_text(ambil_rekap_reimburse(sh))
     except Exception as e:
         logger.exception("Gagal membaca rekap reimburse")
         await update.message.reply_text(f"Gagal membaca Google Sheets: {repr(e)}")
@@ -520,10 +716,53 @@ async def cmd_undo(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Maaf, bot ini bersifat pribadi.")
         return
     try:
-        await update.message.reply_text(hapus_transaksi_terakhir())
+        sh = get_spreadsheet()
+        await update.message.reply_text(hapus_transaksi_terakhir(sh))
     except Exception as e:
         logger.exception("Gagal menghapus transaksi terakhir")
         await update.message.reply_text(f"Gagal menghapus transaksi: {repr(e)}")
+
+
+async def cmd_tugas(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_authorized(update):
+        await update.message.reply_text("Maaf, bot ini bersifat pribadi.")
+        return
+    try:
+        sh = get_spreadsheet()
+        aktif = ambil_tugas_aktif_mentah(sh)
+        await update.message.reply_text(format_daftar_tugas(aktif, untuk_prompt=False))
+    except Exception as e:
+        logger.exception("Gagal membaca daftar tugas")
+        await update.message.reply_text(f"Gagal membaca daftar tugas: {repr(e)}")
+
+
+async def cmd_selesai(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_authorized(update):
+        await update.message.reply_text("Maaf, bot ini bersifat pribadi.")
+        return
+    args = context.args or []
+    if not args or not args[0].lstrip("#").isdigit():
+        await update.message.reply_text("Format: /selesai <nomor_tugas>, misal: /selesai 1")
+        return
+    task_id = int(args[0].lstrip("#"))
+    try:
+        sh = get_spreadsheet()
+        await update.message.reply_text(tandai_tugas_selesai(sh, task_id))
+    except Exception as e:
+        logger.exception("Gagal menandai tugas selesai")
+        await update.message.reply_text(f"Gagal memperbarui tugas: {repr(e)}")
+
+
+async def cmd_reset_memori(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_authorized(update):
+        await update.message.reply_text("Maaf, bot ini bersifat pribadi.")
+        return
+    try:
+        sh = get_spreadsheet()
+        await update.message.reply_text(reset_memori_chat(sh))
+    except Exception as e:
+        logger.exception("Gagal mereset memori")
+        await update.message.reply_text(f"Gagal mereset memori: {repr(e)}")
 
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -538,6 +777,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     media_bytes = None
     mime_type = "image/jpeg"
     is_voice = False
+    user_log_label = teks
 
     if msg.photo:
         photo_file = await msg.photo[-1].get_file()
@@ -545,6 +785,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await photo_file.download_to_memory(buf)
         media_bytes = buf.getvalue()
         mime_type = "image/jpeg"
+        user_log_label = f"[Foto] {teks}".strip()
     elif msg.voice:
         voice_file = await msg.voice.get_file()
         buf = io.BytesIO()
@@ -552,6 +793,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         media_bytes = buf.getvalue()
         mime_type = msg.voice.mime_type or "audio/ogg"
         is_voice = True
+        user_log_label = f"[Voice Note] {teks}".strip()
     elif msg.audio:
         audio_file = await msg.audio.get_file()
         buf = io.BytesIO()
@@ -559,9 +801,22 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         media_bytes = buf.getvalue()
         mime_type = msg.audio.mime_type or "audio/mpeg"
         is_voice = True
+        user_log_label = f"[Audio] {teks}".strip()
+
+    try:
+        sh = get_spreadsheet()
+        riwayat_chat = ambil_memori_chat(sh, limit=MAX_MEMORY_TURNS)
+        tugas_aktif = ambil_tugas_aktif_mentah(sh)
+        tugas_prompt = format_daftar_tugas(tugas_aktif, untuk_prompt=True)
+    except Exception as e:
+        logger.exception("Gagal membaca konteks dari Google Sheets")
+        await msg.reply_text(f"Gagal terhubung ke Google Sheets: {repr(e)}")
+        return
 
     try:
         hasil = proses_dengan_gemini(
+            riwayat_chat=riwayat_chat,
+            daftar_tugas_aktif=tugas_prompt,
             teks=teks,
             media_bytes=media_bytes,
             mime_type=mime_type,
@@ -572,63 +827,66 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await msg.reply_text(f"Maaf, Risa gagal memproses pesan ini: {repr(e)}")
         return
 
+    reply_text = ""
+
     if hasil.intent == "chat":
-        await msg.reply_text(
-            hasil.balasan_chat or "Halo! Ada yang bisa Risa bantu hari ini?"
-        )
-        return
+        reply_text = hasil.balasan_chat or "Halo! Ada yang bisa Risa bantu hari ini?"
 
-    if hasil.intent == "rekap_hari":
-        try:
-            await msg.reply_text(ambil_rekap_sheets(mode="hari"))
-        except Exception as e:
-            await msg.reply_text(f"Gagal membaca Google Sheets: {repr(e)}")
-        return
+    elif hasil.intent == "rekap_hari":
+        reply_text = ambil_rekap_sheets(sh, mode="hari")
 
-    if hasil.intent == "rekap_bulan":
-        try:
-            await msg.reply_text(ambil_rekap_sheets(mode="bulan"))
-        except Exception as e:
-            await msg.reply_text(f"Gagal membaca Google Sheets: {repr(e)}")
-        return
+    elif hasil.intent == "rekap_bulan":
+        reply_text = ambil_rekap_sheets(sh, mode="bulan")
 
-    if hasil.intent == "rekap_reimburse":
-        try:
-            await msg.reply_text(ambil_rekap_reimburse())
-        except Exception as e:
-            await msg.reply_text(f"Gagal membaca Google Sheets: {repr(e)}")
-        return
+    elif hasil.intent == "rekap_reimburse":
+        reply_text = ambil_rekap_reimburse(sh)
 
-    daftar = hasil.transaksi
-    if not daftar:
-        await msg.reply_text(
-            "Risa belum menangkap detail pengeluarannya. Coba sebutkan item, nominal, dan metode bayarnya ya (misal: 'kopi 25k qris')."
-        )
-        return
+    elif hasil.intent == "lihat_tugas":
+        reply_text = format_daftar_tugas(tugas_aktif, untuk_prompt=False)
 
-    force_save = "konfirmasi" in low
-    perlu_konfirmasi, alasan = evaluasi_guardrail(daftar, force_save=force_save)
-    if perlu_konfirmasi:
-        alasan_txt = "\n".join(f"- {a}" for a in alasan)
-        await msg.reply_text(
-            f"Risa belum simpan dulu karena ada info yang perlu dilengkapi:\n\n"
-            f"{format_ringkasan(daftar)}\n\n"
-            f"Catatan guardrail:\n{alasan_txt}\n\n"
-            f"Kirim ulang dengan info lengkap ya (misal: 'kopi 25k qris' atau tambahkan kata 'konfirmasi' untuk nominal >= Rp1 juta)."
-        )
-        return
+    elif hasil.intent == "tambah_tugas":
+        if not hasil.tugas_baru:
+            reply_text = "Risa belum menangkap isi tugas/catatannya. Coba sebutkan hal yang ingin dicatat ya."
+        else:
+            reply_text = tambah_tugas_ke_sheets(sh, hasil.tugas_baru)
 
+    elif hasil.intent == "selesai_tugas":
+        if not hasil.selesai_tugas_id:
+            reply_text = "Tugas nomor berapa yang sudah selesai? Ketik /tugas untuk cek nomornya ya."
+        else:
+            reply_text = tandai_tugas_selesai(sh, hasil.selesai_tugas_id)
+
+    else:  # intent == "pengeluaran"
+        daftar = hasil.transaksi
+        if not daftar:
+            reply_text = (
+                "Risa belum menangkap detail pengeluarannya. Coba sebutkan item, nominal, dan metode bayarnya ya "
+                "(misal: 'kopi 25k qris')."
+            )
+        else:
+            force_save = "konfirmasi" in low
+            perlu_konfirmasi, alasan = evaluasi_guardrail(daftar, force_save=force_save)
+            if perlu_konfirmasi:
+                alasan_txt = "\n".join(f"- {a}" for a in alasan)
+                reply_text = (
+                    f"Risa belum simpan dulu karena ada info yang perlu dilengkapi:\n\n"
+                    f"{format_ringkasan(daftar)}\n\n"
+                    f"Catatan guardrail:\n{alasan_txt}\n\n"
+                    f"Kirim ulang dengan info lengkap ya (misal: 'kopi 25k qris' atau tambahkan kata 'konfirmasi' untuk nominal >= Rp1 juta)."
+                )
+            else:
+                saved, skipped = simpan_ke_sheets(sh, daftar)
+                reply_text = f"Berhasil dicatat ({saved} transaksi):\n{format_ringkasan(daftar)}"
+                if skipped:
+                    reply_text += f"\n\nDilewati (terdeteksi duplikat): {', '.join(skipped)}"
+
+    await msg.reply_text(reply_text)
+
+    # Simpan riwayat obrolan ke tab Memori Chat agar percakapan berikutnya tetap nyambung
     try:
-        saved, skipped = simpan_ke_sheets(daftar)
-    except Exception as e:
-        logger.exception("Gagal menyimpan ke Google Sheets")
-        await msg.reply_text(f"Gagal menyimpan ke Google Sheets: {repr(e)}")
-        return
-
-    reply = f"Berhasil dicatat ({saved} transaksi):\n{format_ringkasan(daftar)}"
-    if skipped:
-        reply += f"\n\nDilewati (terdeteksi duplikat): {', '.join(skipped)}"
-    await msg.reply_text(reply)
+        simpan_memori_chat(sh, user_log_label, reply_text)
+    except Exception:
+        logger.exception("Gagal menyimpan memori chat (non-fatal)")
 
 
 def build_ptb_app() -> Application:
@@ -639,6 +897,11 @@ def build_ptb_app() -> Application:
     ptb.add_handler(CommandHandler("reimburse", cmd_reimburse))
     ptb.add_handler(CommandHandler("undo", cmd_undo))
     ptb.add_handler(CommandHandler("hapus", cmd_undo))
+    ptb.add_handler(CommandHandler("tugas", cmd_tugas))
+    ptb.add_handler(CommandHandler("todo", cmd_tugas))
+    ptb.add_handler(CommandHandler("selesai", cmd_selesai))
+    ptb.add_handler(CommandHandler("done", cmd_selesai))
+    ptb.add_handler(CommandHandler("resetmemori", cmd_reset_memori))
     ptb.add_handler(
         MessageHandler(
             (filters.TEXT | filters.PHOTO | filters.VOICE | filters.AUDIO)
@@ -660,7 +923,7 @@ async def healthcheck():
     return {
         "status": "ok",
         "bot": "RisaGeminiBot",
-        "version": "v3",
+        "version": "v4",
         "host": "vercel",
         "time_wib": now_wib_str(),
     }
@@ -689,7 +952,6 @@ async def cron_daily_rekap(
     authorization: Optional[str] = Header(default=None),
     secret: Optional[str] = Query(default=None),
 ):
-    # Terima request resmi dari Vercel Cron (Bearer CRON_SECRET) atau tes manual dengan ?secret=WEBHOOK_SECRET
     if CRON_SECRET:
         valid_cron = authorization == f"Bearer {CRON_SECRET}"
         valid_manual = bool(WEBHOOK_SECRET and secret == WEBHOOK_SECRET)
@@ -701,11 +963,24 @@ async def cron_daily_rekap(
             status_code=500, detail="TELEGRAM_BOT_TOKEN atau ALLOWED_USER_ID belum diatur"
         )
 
-    ringkasan = ambil_rekap_sheets(mode="hari")
-    pesan = f"Laporan Malam Otomatis ({now_wib_str()}):\n\n{ringkasan}"
+    sh = get_spreadsheet()
+    rekap_keuangan = ambil_rekap_sheets(sh, mode="hari")
+    tugas_aktif = ambil_tugas_aktif_mentah(sh)
+    daftar_tugas = format_daftar_tugas(tugas_aktif, untuk_prompt=False)
+
+    pesan = (
+        f"Laporan Malam Otomatis ({now_wib_str()})\n\n"
+        f"{rekap_keuangan}\n\n"
+        f"{daftar_tugas}"
+    )
 
     ptb_app = build_ptb_app()
     async with ptb_app:
         await ptb_app.bot.send_message(chat_id=ALLOWED_USER_ID, text=pesan)
 
-    return {"ok": True, "sent_to": ALLOWED_USER_ID, "time_wib": now_wib_str()}
+    return {
+        "ok": True,
+        "sent_to": ALLOWED_USER_ID,
+        "active_tasks": len(tugas_aktif),
+        "time_wib": now_wib_str(),
+    }
